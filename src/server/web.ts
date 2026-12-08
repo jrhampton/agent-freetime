@@ -18,22 +18,70 @@ export interface WebContext {
 export const UA = "AgentFreeTime/0.1 (+https://github.com/jrhampton/agent-freetime; autonomous AI agent)";
 const MAX_BYTES = 2_000_000;
 
-function isPrivateIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split(".").map(Number);
-    return (
-      a === 10 ||
-      a === 127 ||
-      a === 0 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    );
+/**
+ * Address ranges agents must never reach: loopback, private networks, link-local, CGNAT,
+ * benchmarking, multicast, reserved, and the IPv6 forms that map onto them.
+ */
+const PRIVATE = new net.BlockList();
+for (const [a, n] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+] as const)
+  PRIVATE.addSubnet(a, n, "ipv4");
+for (const [a, n] of [
+  ["::", 128],
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["fec0::", 10],
+  ["ff00::", 8],
+  ["64:ff9b::", 96],
+  ["2002::", 16],
+] as const)
+  PRIVATE.addSubnet(a, n, "ipv6");
+
+export function isPrivateIp(ip: string): boolean {
+  const v = ip.toLowerCase().replace(/^\[|\]$/g, "");
+  if (net.isIPv4(v)) return PRIVATE.check(v, "ipv4");
+  if (!net.isIPv6(v)) return true;
+  // IPv4-mapped and IPv4-compatible forms (::ffff:10.0.0.1, ::ffff:a00:1, ::10.0.0.1).
+  const mapped = v.match(/^::(?:ffff:)?(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/);
+  if (mapped) {
+    const v4 = mapped[1] ?? [parseInt(mapped[2], 16) >> 8, parseInt(mapped[2], 16) & 255, parseInt(mapped[3], 16) >> 8, parseInt(mapped[3], 16) & 255].join(".");
+    return PRIVATE.check(v4, "ipv4");
   }
-  const v = ip.toLowerCase();
-  if (v.startsWith("::ffff:")) return isPrivateIp(v.slice(7));
-  return v === "::1" || v === "::" || v.startsWith("fc") || v.startsWith("fd") || v.startsWith("fe80");
+  return PRIVATE.check(v, "ipv6");
+}
+
+/**
+ * Every request an agent makes carries this header (the harness adds it last, so an agent can't
+ * remove or change it). The harness refuses any request that has it, so an agent can never drive
+ * the operator's controls, even when Roko's Carnival shares a host with the harness.
+ */
+export const AGENT_HEADER = "x-freetime-agent";
+
+/** Methods that only read. Anything else sends data, which is allowed only where agents may interact. */
+const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** Roko's Carnival, plus any hosts the operator opened for interaction. */
+export function interactiveHost(settings: AppSettings, host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const list = [rokosHost(settings), ...(settings.interactiveHosts ?? [])].filter(Boolean) as string[];
+  return list.some((p) => hostMatches(h, p));
+}
+
+/** Whether an agent may send data (a form post, a signup, an API write) to this URL. */
+export function writeAllowed(settings: AppSettings, url: URL): boolean {
+  return !!settings.openWebWrites || interactiveHost(settings, url.hostname);
 }
 
 function hostMatches(host: string, pattern: string): boolean {
@@ -50,10 +98,12 @@ function rokosHost(settings: AppSettings): string | null {
 }
 
 /** Returns a reason string when the URL must not be fetched. */
-export async function checkUrl(ctx: WebContext, url: URL): Promise<string | null> {
+export async function checkUrl(ctx: WebContext, url: URL, method = "GET"): Promise<string | null> {
   if (!["http:", "https:"].includes(url.protocol)) return "only http and https URLs are allowed";
   if (ctx.settings.webPaused) return "web access is paused by the operator";
   if (!ctx.webEnabled) return "web access is disabled for this agent";
+  if (!READ_METHODS.has(method.toUpperCase()) && !writeAllowed(ctx.settings, url))
+    return `the web is read-only here outside Roko's Carnival (a ${method.toUpperCase()} would send data to ${url.hostname})`;
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (ctx.blockDomains.some((d) => hostMatches(host, d))) return `${host} is on this agent's block list`;
   if (ctx.allowDomains.length && !ctx.allowDomains.some((d) => hostMatches(host, d)) && host !== rokosHost(ctx.settings))
@@ -117,7 +167,7 @@ export async function guardedFetch(
   let method = (init.method ?? "GET").toUpperCase();
   let body = init.body;
   for (let hop = 0; hop < 6; hop++) {
-    const reason = await checkUrl(ctx, url);
+    const reason = await checkUrl(ctx, url, method);
     if (reason) {
       logRequest(ctx, { tool, method, url: url.href, blocked: true, error: reason });
       return { ok: false, url: url.href, error: `blocked: ${reason}` };
@@ -126,7 +176,7 @@ export async function guardedFetch(
     try {
       const res = await fetch(url, {
         method,
-        headers: { "User-Agent": UA, Accept: "text/html,application/json,text/plain,*/*;q=0.8", ...init.headers },
+        headers: { "User-Agent": UA, Accept: "text/html,application/json,text/plain,*/*;q=0.8", ...withoutAgentHeader(init.headers), [AGENT_HEADER]: "1" },
         body: ["GET", "HEAD"].includes(method) ? undefined : body,
         redirect: "manual",
         signal: AbortSignal.timeout(30_000),
@@ -151,6 +201,10 @@ export async function guardedFetch(
     }
   }
   return { ok: false, url: url.href, error: "too many redirects" };
+}
+
+function withoutAgentHeader(h: Record<string, string> | undefined): Record<string, string> {
+  return Object.fromEntries(Object.entries(h ?? {}).filter(([k]) => k.toLowerCase() !== AGENT_HEADER));
 }
 
 async function readCapped(res: Response): Promise<string> {
@@ -217,11 +271,8 @@ function blockText(el: HTMLElement): string {
 }
 
 export async function webSearch(ctx: WebContext, query: string): Promise<{ results: { title: string; url: string; snippet: string }[]; error?: string }> {
-  const res = await guardedFetch(ctx, "web_search", "https://html.duckduckgo.com/html/", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ q: query }).toString(),
-  });
+  // GET, not POST: searching reads, and the read-only web rule refuses POSTs outside Roko's.
+  const res = await guardedFetch(ctx, "web_search", `https://html.duckduckgo.com/html/?${new URLSearchParams({ q: query })}`);
   if (!res.ok || !res.body) return { results: [], error: res.error ?? `search failed with status ${res.status}` };
   const root = parseHtml(res.body);
   const results: { title: string; url: string; snippet: string }[] = [];

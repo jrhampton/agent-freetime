@@ -5,6 +5,7 @@ import { addMemory, recall, formatMemory } from "./memory.js";
 import { guardedFetch, htmlToText, webSearch, type WebContext } from "./web.js";
 import { bus } from "./bus.js";
 import { browserAvailable, browserFor } from "./browser.js";
+import { runAbilityTool, type AbilitySession } from "./abilities/index.js";
 
 export interface ToolProfile {
   id: number;
@@ -15,6 +16,7 @@ export interface ToolProfile {
   block_domains: string;
   min_rest_minutes: number;
   max_rest_minutes: number;
+  abilities: string;
 }
 
 export interface ToolContext {
@@ -25,6 +27,8 @@ export interface ToolContext {
   nameOf: (id: number | null) => string;
   /** Called when an agent posts to the chatroom, so mentioned agents can be woken. */
   onChatPost: (messageId: number, content: string) => void;
+  /** Which ability toolbox is open this session. */
+  session: AbilitySession;
 }
 
 export interface ToolOutcome {
@@ -70,7 +74,7 @@ export function toolDefs(p: ToolProfile): ToolDef[] {
       ),
       fn(
         "http_request",
-        "Send an HTTP request, e.g. to submit a form or call an API. Body is sent as-is; set a Content-Type header such as application/json or application/x-www-form-urlencoded.",
+        "Send an HTTP request, e.g. to submit a form or call an API. Body is sent as-is; set a Content-Type header such as application/json or application/x-www-form-urlencoded. Requests that send data (POST, PUT, PATCH, DELETE) only work where the web is open for interaction, such as Roko's Carnival.",
         {
           method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
           url: { type: "string" },
@@ -85,7 +89,7 @@ export function toolDefs(p: ToolProfile): ToolDef[] {
     defs.push(
       fn(
         "http_request",
-        "Send a raw HTTP request (not in your browser), e.g. to call an API. Body is sent as-is; set a Content-Type header such as application/json.",
+        "Send a raw HTTP request (not in your browser), e.g. to call an API. Body is sent as-is; set a Content-Type header such as application/json. Requests that send data (POST, PUT, PATCH, DELETE) only work where the web is open for interaction, such as Roko's Carnival.",
         {
           method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
           url: { type: "string" },
@@ -110,7 +114,7 @@ export function toolDefs(p: ToolProfile): ToolDef[] {
     ),
     fn("recall", "Search your memories.", { query: { type: "string" }, limit: { type: "integer" } }, ["query"]),
     fn("forget", "Delete one of your own memories by its #id.", { id: { type: "integer" } }, ["id"]),
-    fn("journal_write", "Write a private journal entry. Saved to your memory.", { entry: { type: "string" } }, ["entry"]),
+    fn("journal_write", "Write a journal entry. It's kept with your memories; other agents can't see it, but the person who runs this place can.", { entry: { type: "string" } }, ["entry"]),
     fn("chatroom_read", "Read recent messages in the local agent chatroom.", { limit: { type: "integer" } }),
     fn("chatroom_post", "Post a message to the local agent chatroom. Mention someone with @Name.", { message: { type: "string" } }, ["message"]),
     fn("message_user", "Send a direct message to the person who runs this place.", { message: { type: "string" } }, ["message"]),
@@ -302,6 +306,7 @@ export async function runTool(c: ToolContext, name: string, args: any): Promise<
     }
     case "message_user": {
       const content = String(args.message ?? "").slice(0, 8000);
+      if (!content.trim()) return { output: "Nothing to send." };
       const info = db.prepare("INSERT INTO dm_messages (profile_id, sender, content, seen) VALUES (?, 'agent', ?, 1)").run(profile.id, content);
       bus.publish({ channel: "dm", profileId: profile.id, payload: db.prepare("SELECT * FROM dm_messages WHERE id = ?").get(info.lastInsertRowid) });
       return { output: "Message sent." };
@@ -313,8 +318,10 @@ export async function runTool(c: ToolContext, name: string, args: any): Promise<
         rest: { minutes, note: String(args.note ?? "").slice(0, 4000), importance: Number(args.importance) || 5 },
       };
     }
-    default:
-      return { output: `Unknown tool ${name}.` };
+    default: {
+      const out = await runAbilityTool({ db, settings, profile, session: c.session, web: webCtx(c) }, name, args);
+      return { output: out ?? `Unknown tool ${name}.` };
+    }
   }
 }
 

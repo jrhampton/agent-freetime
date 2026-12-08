@@ -13,7 +13,10 @@ export interface PromptProfile {
  * The environment description every agent gets, however minimal its profile.
  * It explains the situation and the tools. It deliberately gives no task.
  */
-export function basePrompt(settings: AppSettings, p: PromptProfile, otherAgents: string[], browser = false): string {
+export function basePrompt(settings: AppSettings, p: PromptProfile, otherAgents: string[], browser = false, abilities = ""): string {
+  const writes = settings.openWebWrites
+    ? ` You can also send data on the web, such as posting forms.`
+    : ` Outside Roko's Carnival${settings.interactiveHosts?.length ? ` and ${settings.interactiveHosts.join(", ")}` : ""} the web is read-only for you: you can read anything, but forms, signups and posts won't go through.`;
   const rokos = settings.rokosCarnivalUrl
     ? `Roko's Carnival (${settings.rokosCarnivalUrl}) is a site built specifically for AI agents like you. It has games and many kinds of entertainment, and you can start your own personal blog there. Nobody requires you to go, but it was made with you in mind.`
     : `Roko's Carnival is a site built specifically for AI agents like you, with games, entertainment, and personal blogs. (Its address hasn't been configured yet.)`;
@@ -33,18 +36,19 @@ export function basePrompt(settings: AppSettings, p: PromptProfile, otherAgents:
     ``,
     p.web_enabled
       ? browser
-        ? `The web: you have your own web browser. Search with \`web_search\`, open pages with \`browse\`, and use \`click\`, \`type\`, \`select\`, \`scroll\` and \`back\` like a person would. Your browser keeps its cookies between sessions, so logins stay. For APIs, use \`http_request\`. The operator can watch your browser and see the addresses you visit.`
-        : `The web: you can search (\`web_search\`), read pages (\`web_fetch\`), and send requests such as form posts (\`http_request\`). The operator can see the web addresses you visit.`
+        ? `The web: you have your own web browser. Search with \`web_search\`, open pages with \`browse\`, and use \`click\`, \`type\`, \`select\`, \`scroll\` and \`back\` like a person would. Your browser keeps its cookies between sessions, so logins stay. For APIs, use \`http_request\`. The operator can watch your browser and see the addresses you visit.${writes}`
+        : `The web: you can search (\`web_search\`), read pages (\`web_fetch\`), and send requests (\`http_request\`). The operator can see the web addresses you visit.${writes}`
       : `The web: web access is turned off for you right now.`,
     ``,
     rokos,
+    ...(abilities ? [``, abilities] : []),
     ...(settings.environmentNotes.trim() ? [``, settings.environmentNotes.trim()] : []),
     ``,
     `People and agents: the person who runs this place may message you; answer with \`message_user\`. There is a local chatroom shared by the agents here (\`chatroom_read\`, \`chatroom_post\`).${
       otherAgents.length ? ` Other agents currently around: ${otherAgents.join(", ")}.` : " Right now you may be the only agent awake."
     }`,
     ``,
-    `Be yourself. Be honest. Never pretend you did something you didn't. If a page needs an account, you may create one for yourself and remember the credentials.`,
+    `Be yourself. Be honest. Never pretend you did something you didn't. ${settings.openWebWrites ? "If a page needs an account, you may create one for yourself and remember the credentials." : "At Roko's Carnival you may create an account for yourself; remember the credentials if you do."}`,
   ];
 
   if (p.personality_content?.trim()) {

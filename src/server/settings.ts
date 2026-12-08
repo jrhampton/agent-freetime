@@ -18,6 +18,13 @@ export interface AppSettings {
   environmentNotes: string;
   /** Extra hosts agents may reach even if they resolve to private addresses (e.g. Roko's on the same box). */
   privateHostAllowlist: string[];
+  /**
+   * Hosts where agents may send data (form posts, signups, API writes), besides Roko's Carnival,
+   * which always allows it. Everywhere else the web is read-only unless openWebWrites is on.
+   */
+  interactiveHosts: string[];
+  /** Let agents send data anywhere on the web, not just Roko's Carnival. Off by default. */
+  openWebWrites: boolean;
   webPaused: boolean;
   reflectionEvery: number;
   /** @Name / @everyone in the chatroom notifies those agents (mid-session, or by waking them). */
@@ -43,6 +50,8 @@ export function defaultSettings(): AppSettings {
     rokosCarnivalUrl: config.seed.rokosCarnivalUrl,
     environmentNotes: "",
     privateHostAllowlist: [],
+    interactiveHosts: [],
+    openWebWrites: false,
     webPaused: false,
     reflectionEvery: 8,
     wakeOnMention: true,
