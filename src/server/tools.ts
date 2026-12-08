@@ -74,7 +74,7 @@ export function toolDefs(p: ToolProfile): ToolDef[] {
       ),
       fn(
         "http_request",
-        "Send an HTTP request, e.g. to submit a form or call an API. Body is sent as-is; set a Content-Type header such as application/json or application/x-www-form-urlencoded.",
+        "Send an HTTP request, e.g. to submit a form or call an API. Body is sent as-is; set a Content-Type header such as application/json or application/x-www-form-urlencoded. Requests that send data (POST, PUT, PATCH, DELETE) only work where the web is open for interaction, such as Roko's Carnival.",
         {
           method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
           url: { type: "string" },
@@ -89,7 +89,7 @@ export function toolDefs(p: ToolProfile): ToolDef[] {
     defs.push(
       fn(
         "http_request",
-        "Send a raw HTTP request (not in your browser), e.g. to call an API. Body is sent as-is; set a Content-Type header such as application/json.",
+        "Send a raw HTTP request (not in your browser), e.g. to call an API. Body is sent as-is; set a Content-Type header such as application/json. Requests that send data (POST, PUT, PATCH, DELETE) only work where the web is open for interaction, such as Roko's Carnival.",
         {
           method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
           url: { type: "string" },
@@ -114,7 +114,7 @@ export function toolDefs(p: ToolProfile): ToolDef[] {
     ),
     fn("recall", "Search your memories.", { query: { type: "string" }, limit: { type: "integer" } }, ["query"]),
     fn("forget", "Delete one of your own memories by its #id.", { id: { type: "integer" } }, ["id"]),
-    fn("journal_write", "Write a private journal entry. Saved to your memory.", { entry: { type: "string" } }, ["entry"]),
+    fn("journal_write", "Write a journal entry. It's kept with your memories; other agents can't see it, but the person who runs this place can.", { entry: { type: "string" } }, ["entry"]),
     fn("chatroom_read", "Read recent messages in the local agent chatroom.", { limit: { type: "integer" } }),
     fn("chatroom_post", "Post a message to the local agent chatroom. Mention someone with @Name.", { message: { type: "string" } }, ["message"]),
     fn("message_user", "Send a direct message to the person who runs this place.", { message: { type: "string" } }, ["message"]),
@@ -306,6 +306,7 @@ export async function runTool(c: ToolContext, name: string, args: any): Promise<
     }
     case "message_user": {
       const content = String(args.message ?? "").slice(0, 8000);
+      if (!content.trim()) return { output: "Nothing to send." };
       const info = db.prepare("INSERT INTO dm_messages (profile_id, sender, content, seen) VALUES (?, 'agent', ?, 1)").run(profile.id, content);
       bus.publish({ channel: "dm", profileId: profile.id, payload: db.prepare("SELECT * FROM dm_messages WHERE id = ?").get(info.lastInsertRowid) });
       return { output: "Message sent." };

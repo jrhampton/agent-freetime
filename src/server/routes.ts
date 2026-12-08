@@ -9,10 +9,12 @@ import { addMemory, stripEmbedding, type MemoryRow } from "./memory.js";
 import { postChat } from "./tools.js";
 import { bus, type BusMessage } from "./bus.js";
 import fs from "node:fs";
+import path from "node:path";
 import { browserAvailable, latestFrame, screenshotPath } from "./browser.js";
 import { registerAbilityRoutes } from "./abilities/routes.js";
 import { DEFAULT_ABILITIES, parseAbilities } from "./abilities/catalog.js";
 import { agentFiles, zip } from "./agentfile.js";
+import { AGENT_HEADER } from "./web.js";
 
 const PROFILE_FIELDS = {
   name: "string",
@@ -61,7 +63,7 @@ function pickProfile(body: any, partial: boolean): Record<string, unknown> {
         out[k] = Math.max(0, Number(v) || 0);
         break;
       case "nullable-int":
-        out[k] = v === null || v === "" || v === undefined ? null : Number(v);
+        out[k] = v === null || v === "" || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v);
         break;
       case "abilities":
         if (!Array.isArray(v)) throw new HttpError(400, "abilities must be a list");
@@ -83,9 +85,20 @@ function pickProfile(body: any, partial: boolean): Record<string, unknown> {
   return out;
 }
 
+/** Failed logins per client address, so the password can't be guessed at speed. */
+const loginFailures = new Map<string, { count: number; until: number }>();
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_MAX_FAILURES = 8;
+
 export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) {
-  const sessionToken = crypto.createHmac("sha256", config.sessionSecret).update("operator").digest("hex");
-  const authed = (req: FastifyRequest) => !config.adminPassword || req.cookies.session === sessionToken;
+  // The cookie is derived from the password too, so changing ADMIN_PASSWORD signs everyone out.
+  const sessionToken = crypto.createHmac("sha256", config.sessionSecret).update("operator\0" + config.adminPassword).digest("hex");
+  const authed = (req: FastifyRequest) => {
+    if (!config.adminPassword) return true;
+    const c = Buffer.from(String(req.cookies.session ?? ""));
+    const t = Buffer.from(sessionToken);
+    return c.length === t.length && crypto.timingSafeEqual(c, t);
+  };
 
   app.setErrorHandler((err: any, _req, reply) => {
     const code = err.statusCode ?? 500;
@@ -94,22 +107,41 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
   });
 
   app.addHook("onRequest", async (req, reply) => {
+    // Agents' own requests are marked (see AGENT_HEADER). They browse the web, not this harness.
+    if (req.headers[AGENT_HEADER] !== undefined) return reply.code(403).send({ error: "agents can't use the operator's controls" });
     const url = req.url;
     if (!(url.startsWith("/api/") || url.startsWith("/ws"))) return;
+    // Live updates only to pages served from here, so another site can't open the socket with the operator's cookie.
+    if (url.startsWith("/ws") && req.headers.origin && !sameOrigin(req.headers.origin, req.headers.host)) return reply.code(403).send({ error: "bad origin" });
     if (url.startsWith("/api/auth") || url.startsWith("/api/login")) return;
-    if (!authed(req)) reply.code(401).send({ error: "login required" });
+    if (!authed(req)) return reply.code(401).send({ error: "login required" });
+  });
+  app.addHook("onSend", async (req, reply, payload) => {
+    if (!reply.hasHeader("Content-Security-Policy")) reply.header("Content-Security-Policy", "frame-ancestors 'none'");
+    reply.header("X-Frame-Options", "DENY").header("X-Content-Type-Options", "nosniff").header("Referrer-Policy", "same-origin");
+    if (req.url.startsWith("/api/") && !reply.hasHeader("Cache-Control")) reply.header("Cache-Control", "no-store");
+    return payload;
   });
 
   // ---- auth
   app.get("/api/auth", async (req) => ({ required: !!config.adminPassword, authed: authed(req) }));
   app.post("/api/login", async (req, reply) => {
+    const ip = req.ip;
+    const now = Date.now();
+    const f = loginFailures.get(ip);
+    if (f && f.until > now && f.count >= LOGIN_MAX_FAILURES) throw new HttpError(429, "too many wrong passwords; try again in a few minutes");
     const pw = String((req.body as any)?.password ?? "");
-    const a = Buffer.from(pw),
-      b = Buffer.from(config.adminPassword);
-    if (!config.adminPassword || (a.length === b.length && crypto.timingSafeEqual(a, b))) {
-      reply.setCookie("session", sessionToken, { path: "/", httpOnly: true, sameSite: "lax", maxAge: 60 * 60 * 24 * 30 });
+    // Compare digests so the check takes the same time whatever the lengths.
+    const a = crypto.createHash("sha256").update(pw).digest(),
+      b = crypto.createHash("sha256").update(config.adminPassword).digest();
+    if (!config.adminPassword || crypto.timingSafeEqual(a, b)) {
+      loginFailures.delete(ip);
+      const secure = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https";
+      reply.setCookie("session", sessionToken, { path: "/", httpOnly: true, sameSite: "strict", secure, maxAge: 60 * 60 * 24 * 30 });
       return { ok: true };
     }
+    loginFailures.set(ip, { count: (f && f.until > now ? f.count : 0) + 1, until: now + LOGIN_WINDOW_MS });
+    if (loginFailures.size > 10_000) loginFailures.clear();
     await new Promise((r) => setTimeout(r, 800));
     throw new HttpError(401, "wrong password");
   });
@@ -138,10 +170,19 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
       }
     }
     if (body.defaultProvider === "freellmapi" || body.defaultProvider === "openrouter") patch.defaultProvider = body.defaultProvider;
-    if (body.embeddings) patch.embeddings = { ...cur.embeddings, ...body.embeddings };
+    if (body.embeddings && typeof body.embeddings === "object") {
+      const e = body.embeddings;
+      patch.embeddings = {
+        enabled: typeof e.enabled === "boolean" ? e.enabled : cur.embeddings.enabled,
+        provider: e.provider === "freellmapi" || e.provider === "openrouter" ? e.provider : cur.embeddings.provider,
+        model: typeof e.model === "string" ? e.model.trim() : cur.embeddings.model,
+      };
+    }
     if (typeof body.rokosCarnivalUrl === "string") patch.rokosCarnivalUrl = body.rokosCarnivalUrl.trim();
     if (typeof body.environmentNotes === "string") patch.environmentNotes = body.environmentNotes;
     if (Array.isArray(body.privateHostAllowlist)) patch.privateHostAllowlist = body.privateHostAllowlist.map(String).map((s: string) => s.trim()).filter(Boolean);
+    if (Array.isArray(body.interactiveHosts)) patch.interactiveHosts = body.interactiveHosts.map(String).map((s: string) => s.trim()).filter(Boolean);
+    if (typeof body.openWebWrites === "boolean") patch.openWebWrites = body.openWebWrites;
     if (typeof body.webPaused === "boolean") patch.webPaused = body.webPaused;
     if (typeof body.wakeOnMention === "boolean") patch.wakeOnMention = body.wakeOnMention;
     if (body.reflectionEvery !== undefined) patch.reflectionEvery = Math.max(0, Math.round(Number(body.reflectionEvery) || 0));
@@ -200,7 +241,11 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
     memory_count: (db.prepare("SELECT COUNT(*) AS c FROM memories WHERE profile_id = ?").get(p.id) as any).c,
     unread_dms: (db.prepare("SELECT COUNT(*) AS c FROM dm_messages WHERE profile_id = ? AND sender = 'agent' AND id > COALESCE((SELECT MAX(id) FROM dm_messages WHERE profile_id = ? AND sender = 'user'), 0)").get(p.id, p.id) as any).c,
   });
-  app.get("/api/profiles", async () => (db.prepare("SELECT * FROM profiles ORDER BY name").all() as any[]).map(profileView));
+  // Archived agents are kept, with everything they're made of, but listed apart and never woken.
+  app.get("/api/profiles", async (req) => {
+    const archived = (req.query as any).archived === "1";
+    return (db.prepare(`SELECT * FROM profiles WHERE archived_at IS ${archived ? "NOT NULL" : "NULL"} ORDER BY name`).all() as any[]).map(profileView);
+  });
   app.get("/api/profiles/:id", async (req) => {
     const p = db.prepare("SELECT * FROM profiles WHERE id = ?").get(Number((req.params as any).id));
     if (!p) throw new HttpError(404, "not found");
@@ -215,30 +260,59 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
       const info = db.prepare(`INSERT INTO profiles (${cols.join(",")}) VALUES (${cols.map((c) => "@" + c).join(",")})`).run(f);
       return profileView(db.prepare("SELECT * FROM profiles WHERE id = ?").get(info.lastInsertRowid));
     } catch (e: any) {
-      if (String(e.message).includes("UNIQUE")) throw new HttpError(409, "an agent with that name already exists");
+      if (String(e.message).includes("UNIQUE")) throw new HttpError(409, "an agent with that name already exists (archived agents keep their names)");
       throw e;
     }
   });
   app.put("/api/profiles/:id", async (req) => {
     const id = Number((req.params as any).id);
+    existing(id);
     const f = pickProfile(req.body, true);
     if (!Object.keys(f).length) throw new HttpError(400, "nothing to update");
+    const cur = db.prepare("SELECT min_rest_minutes, max_rest_minutes FROM profiles WHERE id = ?").get(id) as { min_rest_minutes: number; max_rest_minutes: number };
+    if (Number(f.max_rest_minutes ?? cur.max_rest_minutes) < Number(f.min_rest_minutes ?? cur.min_rest_minutes))
+      throw new HttpError(400, "the longest rest can't be shorter than the shortest rest");
     try {
       db.prepare(`UPDATE profiles SET ${Object.keys(f).map((c) => `${c} = @${c}`).join(", ")}, updated_at = datetime('now') WHERE id = @id`).run({ ...f, id });
     } catch (e: any) {
-      if (String(e.message).includes("UNIQUE")) throw new HttpError(409, "an agent with that name already exists");
+      if (String(e.message).includes("UNIQUE")) throw new HttpError(409, "an agent with that name already exists (archived agents keep their names)");
       throw e;
     }
     return profileView(db.prepare("SELECT * FROM profiles WHERE id = ?").get(id));
   });
+  const existing = (id: number) => {
+    const p = db.prepare("SELECT * FROM profiles WHERE id = ?").get(id) as { id: number; archived_at: string | null } | undefined;
+    if (!p) throw new HttpError(404, "Agent not found");
+    return p;
+  };
+  // Archive: stop the agent and put it away. Nothing is deleted; restore brings it back as it was.
+  const archive = (id: number) => {
+    existing(id);
+    mgr.stop(id);
+    db.prepare("UPDATE profiles SET archived_at = COALESCE(archived_at, datetime('now')), autostart = 0 WHERE id = ?").run(id);
+    return profileView(db.prepare("SELECT * FROM profiles WHERE id = ?").get(id));
+  };
+  app.post("/api/profiles/:id/archive", async (req) => archive(Number((req.params as any).id)));
+  app.post("/api/profiles/:id/restore", async (req) => {
+    const id = Number((req.params as any).id);
+    existing(id);
+    db.prepare("UPDATE profiles SET archived_at = NULL WHERE id = ?").run(id);
+    return profileView(db.prepare("SELECT * FROM profiles WHERE id = ?").get(id));
+  });
+  // DELETE archives. Deleting for good takes ?permanent=1, and only for an agent already archived.
   app.delete("/api/profiles/:id", async (req) => {
     const id = Number((req.params as any).id);
+    if ((req.query as any).permanent !== "1") return archive(id);
+    const p = existing(id);
+    if (!p.archived_at) throw new HttpError(409, "Archive the agent first; only archived agents can be deleted for good.");
     mgr.remove(id);
     db.prepare("DELETE FROM profiles WHERE id = ?").run(id);
+    removeAgentFiles(id);
     return { ok: true };
   });
   app.post("/api/profiles/:id/start", async (req) => {
     const id = Number((req.params as any).id);
+    if (existing(id).archived_at) throw new HttpError(409, "This agent is archived. Restore it before launching.");
     mgr.start(id);
     return mgr.state(id);
   });
@@ -249,11 +323,12 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
   });
   app.post("/api/profiles/:id/wake", async (req) => {
     const id = Number((req.params as any).id);
+    existing(id);
     mgr.wake(id);
     return mgr.state(id);
   });
   app.post("/api/agents/start-all", async () => {
-    for (const p of db.prepare("SELECT id FROM profiles").all() as { id: number }[]) mgr.start(p.id);
+    for (const p of db.prepare("SELECT id FROM profiles WHERE archived_at IS NULL").all() as { id: number }[]) mgr.start(p.id);
     return { ok: true };
   });
   app.post("/api/agents/stop-all", async () => {
@@ -365,6 +440,7 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
   });
   app.post("/api/profiles/:id/dm", async (req) => {
     const id = Number((req.params as any).id);
+    existing(id);
     const content = String((req.body as any)?.content ?? "").trim();
     if (!content) throw new HttpError(400, "content is required");
     const info = db.prepare("INSERT INTO dm_messages (profile_id, sender, content) VALUES (?, 'user', ?)").run(id, content);
@@ -412,7 +488,8 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
   });
 
   app.get("/api/overview", async () => ({
-    agents: (db.prepare("SELECT COUNT(*) AS c FROM profiles").get() as any).c,
+    agents: (db.prepare("SELECT COUNT(*) AS c FROM profiles WHERE archived_at IS NULL").get() as any).c,
+    archived: (db.prepare("SELECT COUNT(*) AS c FROM profiles WHERE archived_at IS NOT NULL").get() as any).c,
     running: mgr.runningNames().length,
     memories: (db.prepare("SELECT COUNT(*) AS c FROM memories").get() as any).c,
     sharedMemories: (db.prepare("SELECT COUNT(*) AS c FROM memories WHERE scope = 'shared'").get() as any).c,
@@ -487,6 +564,24 @@ export function registerRoutes(app: FastifyInstance, db: DB, mgr: AgentManager) 
       trailing.forEach((t) => clearTimeout(t));
     });
   });
+}
+
+/** Everything on disk that belongs to one agent: its workspace, browser cookies and screenshots. */
+function removeAgentFiles(id: number) {
+  for (const p of [
+    path.join(config.dataDir, "workspaces", String(id)),
+    path.join(config.dataDir, "screens", String(id)),
+    path.join(config.dataDir, "browser", `${id}.json`),
+  ])
+    fs.rmSync(p, { recursive: true, force: true });
+}
+
+function sameOrigin(origin: string, host: string | undefined): boolean {
+  try {
+    return !!host && new URL(origin).host === host;
+  } catch {
+    return false;
+  }
 }
 
 function ftsSafe(q: string): string {

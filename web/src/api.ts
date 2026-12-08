@@ -61,6 +61,8 @@ export interface Profile {
   tokens_today: number;
   memory_count: number;
   unread_dms: number;
+  /** Set when archived: paused and put away, with all its files kept. */
+  archived_at: string | null;
 }
 
 export interface Personality {
@@ -133,6 +135,8 @@ export interface Settings {
   rokosCarnivalUrl: string;
   environmentNotes: string;
   privateHostAllowlist: string[];
+  interactiveHosts: string[];
+  openWebWrites: boolean;
   webPaused: boolean;
   reflectionEvery: number;
   wakeOnMention: boolean;

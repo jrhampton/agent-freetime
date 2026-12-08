@@ -3,7 +3,7 @@ import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright-core";
 import { config } from "./config.js";
 import { bus } from "./bus.js";
-import { checkUrl, logRequest, UA, type WebContext } from "./web.js";
+import { AGENT_HEADER, checkUrl, logRequest, UA, type WebContext } from "./web.js";
 
 /**
  * Each agent gets its own browser context (its own cookies, so logins persist between sessions)
@@ -96,7 +96,7 @@ export class AgentBrowser {
       if (/^(data|blob|about):/.test(url)) return route.continue();
       let reason: string | null;
       try {
-        reason = await checkUrl(this.web, new URL(url));
+        reason = await checkUrl(this.web, new URL(url), req.method());
       } catch {
         reason = "invalid URL";
       }
@@ -104,7 +104,7 @@ export class AgentBrowser {
         if (req.isNavigationRequest()) logRequest(this.web, { tool: this.tool, method: req.method(), url, blocked: true, error: reason });
         return route.abort("blockedbyclient");
       }
-      return route.continue();
+      return route.continue({ headers: { ...req.headers(), [AGENT_HEADER]: "1" } });
     });
     this.page = await this.ctx.newPage();
     this.page.on("response", (res) => {

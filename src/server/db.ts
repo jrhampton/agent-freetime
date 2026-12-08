@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS profiles (
   autostart INTEGER NOT NULL DEFAULT 0,
   last_chat_seen_id INTEGER NOT NULL DEFAULT 0,
   tick_count INTEGER NOT NULL DEFAULT 0,
+  -- Set when the agent is archived: paused and put away with all its files, ready to restore.
+  archived_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -182,6 +184,7 @@ function migrate(db: DB) {
     if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
   };
   add("profiles", "session_minutes", "REAL NOT NULL DEFAULT 0");
+  add("profiles", "archived_at", "TEXT");
   add("profiles", "abilities", `TEXT NOT NULL DEFAULT '["writing-desk","wikipedia"]'`);
 }
 

@@ -283,6 +283,15 @@ export function AgentEditor({ profile, onSaved }: { profile?: Profile; onSaved: 
 const TABS = ["live", "workspace", "abilities", "activity", "chat", "memory", "web", "sessions", "anatomy", "profile"] as const;
 const TAB_LABELS: Record<string, string> = { anatomy: "What it is" };
 
+/** A comma-separated list that keeps what you type (commas, spaces) until you leave the field. */
+function ListInput({ value, onChange, placeholder }: { value: string[]; onChange: (v: string[]) => void; placeholder?: string }) {
+  const joined = value.join(", ");
+  const [text, setText] = useState(joined);
+  useEffect(() => setText(joined), [joined]);
+  const commit = (t: string) => onChange(t.split(",").map((x) => x.trim()).filter(Boolean));
+  return <input value={text} placeholder={placeholder} onChange={(e) => (setText(e.target.value), commit(e.target.value))} onBlur={() => setText(joined)} />;
+}
+
 export function AgentDetail({ profile, profiles, tab, reload }: { profile: Profile; profiles: Profile[]; tab: string; reload: () => void }) {
   const t = (TABS as readonly string[]).includes(tab) ? tab : "live";
   const on = profile.state.status !== "stopped";
@@ -331,24 +340,99 @@ export function AgentDetail({ profile, profiles, tab, reload }: { profile: Profi
       {t === "profile" ? (
         <div className="stack">
           <AgentEditor profile={profile} onSaved={() => reload()} />
-          <div className="card row between">
-            <span className="muted">
-              Deleting an agent deletes its files: memories, journal and history. No model is affected. <a href={`/api/profiles/${profile.id}/download`}>Download {profile.name} first</a> if you might want it back.
-            </span>
-            <button
-              className="danger"
-              onClick={async () => {
-                if (!confirm(`Delete ${profile.name} and all its memories? This can't be undone.`)) return;
-                await api.del(`/profiles/${profile.id}`);
-                location.hash = "#/";
-                reload();
-              }}
-            >
-              Delete agent
-            </button>
-          </div>
+          <ArchiveCard profile={profile} reload={reload} />
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Putting an agent away. Archiving is the default and loses nothing: the agent stops, its files stay,
+ * and restore brings it back as it was. Deleting for good is a second, separate step.
+ */
+function ArchiveCard({ profile, reload }: { profile: Profile; reload: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const act = async (fn: () => Promise<unknown>, to?: string) => {
+    setBusy(true);
+    try {
+      await fn();
+      if (to) location.hash = to;
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!profile.archived_at)
+    return (
+      <div className="card row between">
+        <span className="muted" style={{ maxWidth: "70ch" }}>
+          Archiving stops {profile.name} and puts it away with everything it's made of: its profile, memories, journal and workspace. Nothing is deleted, and you can
+          restore it later. <a href={`/api/profiles/${profile.id}/download`}>Download {profile.name}</a> to keep a copy of your own.
+        </span>
+        <button disabled={busy} onClick={() => act(() => api.post(`/profiles/${profile.id}/archive`), "#/archived")}>
+          Archive
+        </button>
+      </div>
+    );
+  return (
+    <div className="card stack">
+      <div className="row between">
+        <span>
+          <b>{profile.name} is archived.</b> <span className="muted">It won't be woken. Its files are kept as they were.</span>
+        </span>
+        <button className="primary" disabled={busy} onClick={() => act(() => api.post(`/profiles/${profile.id}/restore`))}>
+          Restore
+        </button>
+      </div>
+      <div className="row between">
+        <span className="muted small" style={{ maxWidth: "70ch" }}>
+          Deleting for good removes these files: profile, memories, journal, session history, workspace and browser cookies. There's no model inside to affect, and this
+          can't be undone. <a href={`/api/profiles/${profile.id}/download`}>Download {profile.name}</a> first if you might want it.
+        </span>
+        <button
+          className="danger"
+          disabled={busy}
+          onClick={() => {
+            if (!confirm(`Delete ${profile.name}'s files for good? This can't be undone.`)) return;
+            void act(() => api.del(`/profiles/${profile.id}?permanent=1`), "#/archived");
+          }}
+        >
+          Delete for good
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Agents that were put away, to restore or delete for good. */
+export function Archived() {
+  const [list, setList] = useState<Profile[] | null>(null);
+  const load = () => api.get<Profile[]>("/profiles?archived=1").then(setList);
+  useEffect(() => {
+    void load();
+  }, []);
+  return (
+    <div className="stack">
+      <h1>Archived agents</h1>
+      <p className="muted" style={{ maxWidth: "70ch" }}>
+        An agent is its files: a profile, memories, a journal, a workspace. Archived agents keep all of them and are never woken. Restore one to launch it again.
+      </p>
+      {!list ? null : list.length ? (
+        list.map((p) => (
+          <div key={p.id} className="card stack">
+            <div className="row">
+              <Avatar p={p} /> <b>{p.name}</b>
+              <span className="muted small">
+                archived {p.archived_at?.slice(0, 10)} · {p.tick_count} sessions · {p.memory_count} memories
+              </span>
+            </div>
+            <ArchiveCard profile={p} reload={load} />
+          </div>
+        ))
+      ) : (
+        <div className="card empty">Nothing archived.</div>
+      )}
     </div>
   );
 }
@@ -954,11 +1038,18 @@ export function SettingsPage() {
       <div className="card form">
         <h2 style={{ margin: 0 }}>Web & chat</h2>
         <Field label="Trusted private hosts" hint="Agents are blocked from private network addresses (so they can't reach your LLM router or other services). List hosts that are OK anyway, comma separated.">
-          <input
-            value={s.privateHostAllowlist.join(", ")}
-            onChange={(e) => setS({ ...s, privateHostAllowlist: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })}
-          />
+          <ListInput value={s.privateHostAllowlist} onChange={(v) => setS({ ...s, privateHostAllowlist: v })} />
         </Field>
+        <Field
+          label="Where agents can send data"
+          hint="Everywhere else the web is read-only: agents can read anything, but forms, signups, posts and API writes are refused. Roko's Carnival (every port on its host) is always open. Add more hosts here, comma separated."
+        >
+          <ListInput value={s.interactiveHosts ?? []} onChange={(v) => setS({ ...s, interactiveHosts: v })} placeholder="Roko's Carnival only" />
+        </Field>
+        <label className="check">
+          <input type="checkbox" checked={!!s.openWebWrites} onChange={(e) => setS({ ...s, openWebWrites: e.target.checked })} /> Let agents send data anywhere on the
+          web (not recommended: they can sign up, post and message as themselves on any site)
+        </label>
         <label className="check">
           <input type="checkbox" checked={s.wakeOnMention} onChange={(e) => setS({ ...s, wakeOnMention: e.target.checked })} /> Notify agents when they're @mentioned in
           the chatroom (@everyone notifies all)

@@ -5,7 +5,7 @@ import { api } from "./api";
 import { startLive } from "./live";
 import { useProfiles } from "./components";
 import { About } from "./about";
-import { AgentDetail, AgentEditor, Browsers, Chatroom, Dashboard, Personalities, SettingsPage, SharedMemory, WebMonitor } from "./pages";
+import { AgentDetail, AgentEditor, Archived, Browsers, Chatroom, Dashboard, Personalities, SettingsPage, SharedMemory, WebMonitor } from "./pages";
 
 function useHash() {
   const [hash, setHash] = useState(location.hash || "#/");
@@ -26,6 +26,7 @@ const NAV = [
   ["#/personalities", "🎭", "Personalities"],
   ["#/settings", "⚙️", "Settings"],
   ["#/about", "🌀", "Minds, maybe"],
+  ["#/archived", "🗄️", "Archived"],
 ] as const;
 
 function Shell() {
@@ -54,13 +55,14 @@ function Shell() {
     );
   else if (parts[0] === "agents") {
     const p = profiles.find((x) => x.id === Number(parts[1]));
-    page = p ? <AgentDetail key={p.id} profile={p} profiles={profiles} tab={parts[2] ?? "activity"} reload={reload} /> : <div className="empty">Agent not found.</div>;
+    page = p ? <AgentDetail key={p.id} profile={p} profiles={profiles} tab={parts[2] ?? "live"} reload={reload} /> : <div className="empty">Agent not found.</div>;
   } else if (parts[0] === "chatroom") page = <Chatroom profiles={profiles} />;
   else if (parts[0] === "browsers") page = <Browsers profiles={profiles} focusId={parts[1] && parts[1] !== "all" ? Number(parts[1]) : undefined} />;
   else if (parts[0] === "web") page = <WebMonitor profiles={profiles} />;
   else if (parts[0] === "memory") page = <SharedMemory profiles={profiles} />;
   else if (parts[0] === "personalities") page = <Personalities />;
   else if (parts[0] === "settings") page = <SettingsPage />;
+  else if (parts[0] === "archived") page = <Archived />;
   else if (parts[0] === "about") page = <About profiles={profiles} />;
   else page = <Dashboard profiles={profiles} />;
 
@@ -70,7 +72,12 @@ function Shell() {
   return (
     <div className="layout">
       <aside className="sidebar">
-        <div className="brand">🎪 Agent Free Time</div>
+        <div className="brand">
+          <span className="wm">
+            <span className="wm-a">FREE</span> <span className="wm-b">TIME</span>
+          </span>
+          <span className="tag">nothing to do, on purpose</span>
+        </div>
         <nav className="nav stack" style={{ gap: 2 }}>
           {NAV.map(([h, icon, label]) => (
             <a key={h} href={h} className={active(h) ? "active" : ""}>
@@ -114,7 +121,10 @@ function Login({ onDone }: { onDone: () => void }) {
   };
   return (
     <form className="card login form" onSubmit={submit}>
-      <h1>🎪 Agent Free Time</h1>
+      <h1 className="wm">
+        <span className="wm-a">FREE</span> TIME
+      </h1>
+      <p className="tag">for artificial minds with nothing to do</p>
       <input type="password" placeholder="Password" value={pw} onChange={(e) => setPw(e.target.value)} autoFocus />
       {err ? <div className="badge bad">{err}</div> : null}
       <button className="primary" type="submit">
